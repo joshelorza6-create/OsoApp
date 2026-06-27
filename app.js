@@ -1,5 +1,8 @@
 const sports = [
   "World Cup",
+  "CFB",
+  "CBB",
+  "Women's CBB",
   "NBA",
   "WNBA",
   "NFL",
@@ -20,14 +23,17 @@ const seasonOrder = {
   MLB: 2,
   NFL: 3,
   "World Cup": 4,
-  Soccer: 5,
-  Tennis: 6,
-  UFC: 7,
-  "Formula 1": 8,
-  CDL: 9,
-  Valorant: 10,
-  CS2: 11,
-  "League of Legends": 12,
+  CFB: 5,
+  Soccer: 6,
+  Tennis: 7,
+  UFC: 8,
+  "Formula 1": 9,
+  CBB: 13,
+  "Women's CBB": 14,
+  CDL: 15,
+  Valorant: 16,
+  CS2: 17,
+  "League of Legends": 18,
   NBA: 98,
   NHL: 99,
 };
@@ -42,6 +48,8 @@ const state = {
   selectedLivePlayerId: "",
   selectedTeam: "Boston Celtics",
   profileMenuOpen: false,
+  authUser: null,
+  authMode: "signin",
   searchQuery: "",
   avatarUrl: "",
   bio: "",
@@ -50,14 +58,24 @@ const state = {
   selectedSports: new Set(["WNBA", "MLB", "NFL", "World Cup", "CDL", "Tennis", "Soccer"]),
   sportsDb: { team: "", loading: false, data: null, error: "" },
   sportsDbLive: { loading: false, loaded: false, events: [], error: "" },
+  espnTeams: { loading: false, loaded: false, items: [] },
+  espnRoster: { team: "", loading: false, data: null, error: "" },
+  espnScores: {},
   collapsedSections: new Set(),
   infoSections: new Set(),
 };
 
 const chartRegistry = new Map();
+const ACCOUNT_STORE_KEY = "oso-odds-accounts-v1";
+const SESSION_STORE_KEY = "oso-odds-session-v1";
+const defaultSelectedSports = ["WNBA", "MLB", "NFL", "World Cup", "CDL", "Tennis", "Soccer"];
+const espnScoreboardSports = new Set(["NBA", "WNBA", "NFL", "MLB", "NHL", "CFB", "CBB", "Women's CBB", "World Cup", "Soccer", "Tennis", "UFC", "Formula 1"]);
 
 const sportEmoji = {
   "World Cup": "\u26bd",
+  CFB: "\ud83c\udfc8",
+  CBB: "\ud83c\udfc0",
+  "Women's CBB": "\ud83c\udfc0",
   NBA: "\ud83c\udfc0",
   WNBA: "\ud83c\udfc0",
   NFL: "\ud83c\udfc8",
@@ -206,7 +224,11 @@ function sportLabel(sport) { return `${sportEmoji[sport] || "\ud83c\udfdf\ufe0f"
 function appIcon(book) { return `<span class="app-icon ${appIconClass[book] || ""}" title="${book}">${book === "PrizePicks" ? "PP" : book === "Underdog" ? "UD" : book[0]}</span>`; }
 function orderedSports() { return [...sports].sort((a, b) => (seasonOrder[a] || 50) - (seasonOrder[b] || 50)); }
 function hasActiveLine(player) { return !["No active line", "Out", "Inactive"].includes(player.injury); }
-function teamSport(team) { return Object.entries(teamCatalog).find(([, teams]) => teams.includes(team))?.[0] || ""; }
+function teamSport(team) {
+  return state.espnTeams.items.find((item) => item.name === team)?.sport
+    || Object.entries(teamCatalog).find(([, teams]) => teams.includes(team))?.[0]
+    || "";
+}
 function displayTeamName(team) { return fullTeamNames[team] || team; }
 function playerFullTeam(player) { return displayTeamName(player.team); }
 function teamPlayers(team) {
@@ -216,6 +238,9 @@ function teamGame(team) {
   return games.find((game) => game.teams.includes(team) || game.teams.includes(team.replace(/^(Los Angeles|New York|Kansas City|Las Vegas) /, "$1")) || game.teams.includes(team.split(" ").slice(-1)[0]));
 }
 function normalized(text) { return text.toLowerCase().trim(); }
+function escapeHtml(value) {
+  return String(value || "").replace(/[&<>'"]/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" })[character]);
+}
 function sportsDbTeam() { return state.sportsDb.team === state.selectedTeam ? state.sportsDb.data : null; }
 function sanitizeBio(text) {
   let blocked = false;
@@ -223,13 +248,191 @@ function sanitizeBio(text) {
   return { clean: clean.replace(/\s{2,}/g, " ").trimStart(), blocked };
 }
 
+function readAccounts() {
+  try { return JSON.parse(localStorage.getItem(ACCOUNT_STORE_KEY) || "{}"); }
+  catch { return {}; }
+}
+
+function writeAccounts(accounts) {
+  localStorage.setItem(ACCOUNT_STORE_KEY, JSON.stringify(accounts));
+}
+
+function userInitials() {
+  if (!state.authUser) return "U";
+  return state.authUser.name.split(/\s+/).filter(Boolean).slice(0, 2).map((part) => part[0]).join("").toUpperCase() || "U";
+}
+
+function applyProfile(profile = {}) {
+  state.avatarUrl = profile.avatarUrl || "";
+  state.bio = profile.bio || "";
+  state.bioWarning = "";
+  state.selectedTeams = new Set(profile.selectedTeams || []);
+  state.selectedSports = new Set(profile.selectedSports || defaultSelectedSports);
+}
+
+function loadAuthSession() {
+  const email = normalized(localStorage.getItem(SESSION_STORE_KEY) || "");
+  const account = readAccounts()[email];
+  if (!email || !account) {
+    localStorage.removeItem(SESSION_STORE_KEY);
+    state.authUser = null;
+    applyProfile();
+    return;
+  }
+  state.authUser = { email, name: account.name };
+  applyProfile(account.profile);
+}
+
+function persistCurrentProfile() {
+  if (!state.authUser) return;
+  const accounts = readAccounts();
+  const account = accounts[state.authUser.email];
+  if (!account) return;
+  account.profile = {
+    avatarUrl: state.avatarUrl,
+    bio: state.bio,
+    selectedTeams: [...state.selectedTeams],
+    selectedSports: [...state.selectedSports],
+  };
+  accounts[state.authUser.email] = account;
+  writeAccounts(accounts);
+}
+
+async function passwordDigest(password, salt) {
+  const bytes = new TextEncoder().encode(`${salt}:${password}`);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function resizedProfileImage(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.addEventListener("error", () => reject(new Error("That image could not be read.")));
+    reader.addEventListener("load", () => {
+      const image = new Image();
+      image.addEventListener("error", () => reject(new Error("That image format is not supported.")));
+      image.addEventListener("load", () => {
+        const size = 256;
+        const canvas = document.createElement("canvas");
+        canvas.width = size;
+        canvas.height = size;
+        const context = canvas.getContext("2d");
+        const sourceSize = Math.min(image.naturalWidth, image.naturalHeight);
+        const sourceX = (image.naturalWidth - sourceSize) / 2;
+        const sourceY = (image.naturalHeight - sourceSize) / 2;
+        context.drawImage(image, sourceX, sourceY, sourceSize, sourceSize, 0, 0, size, size);
+        resolve(canvas.toDataURL("image/jpeg", 0.82));
+      });
+      image.src = reader.result;
+    });
+    reader.readAsDataURL(file);
+  });
+}
+
+function renderAccountControl() {
+  const button = qs("#profile-button");
+  const menu = qs("#profile-menu");
+  if (!button || !menu) return;
+  button.innerHTML = state.authUser && state.avatarUrl ? `<img src="${state.avatarUrl}" alt="${escapeHtml(state.authUser.name)} profile" />` : userInitials();
+  button.setAttribute("aria-label", state.authUser ? `Open ${state.authUser.name} account menu` : "Open sign in menu");
+  menu.innerHTML = state.authUser
+    ? `<div class="profile-menu-user"><strong>${escapeHtml(state.authUser.name)}</strong><small>${escapeHtml(state.authUser.email)}</small></div><button data-profile-action="profile">Profile</button><button data-profile-action="signout">Sign out</button>`
+    : `<button data-profile-action="signin">Sign in</button><button data-profile-action="signup">Create account</button>`;
+  menu.classList.toggle("active", state.profileMenuOpen);
+}
+
+function showAuthModal(mode = "signin") {
+  state.authMode = mode;
+  const isSignup = mode === "signup";
+  qs("#auth-title").textContent = isSignup ? "Create account" : "Sign in";
+  qs("#auth-submit").textContent = isSignup ? "Create account" : "Sign in";
+  qs(".auth-name-field").hidden = !isSignup;
+  qs("#auth-name").required = isSignup;
+  qs("#auth-password").autocomplete = isSignup ? "new-password" : "current-password";
+  qs("#auth-error").textContent = "";
+  qsa("[data-auth-mode]").forEach((button) => button.classList.toggle("active", button.dataset.authMode === mode));
+  qs("#auth-modal").classList.add("active");
+  setTimeout(() => qs(isSignup ? "#auth-name" : "#auth-email").focus(), 0);
+}
+
+function closeAuthModal() {
+  qs("#auth-modal").classList.remove("active");
+  qs("#auth-form").reset();
+  qs("#auth-error").textContent = "";
+}
+
+function signOut() {
+  localStorage.removeItem(SESSION_STORE_KEY);
+  state.authUser = null;
+  state.profileMenuOpen = false;
+  applyProfile();
+  if (state.currentView === "profile") showView("home");
+  renderAll();
+  renderAccountControl();
+}
+
 function searchResults(query) {
   const q = normalized(query);
   if (!q) return [];
   const playerResults = players.filter((player) => normalized(player.name).includes(q)).slice(0, 5).map((player) => ({ type: "player", label: player.name, meta: `${player.sport} - ${player.team}`, id: player.id }));
-  const teams = Object.entries(teamCatalog).flatMap(([sport, items]) => items.map((team) => ({ sport, team })));
+  const staticTeams = Object.entries(teamCatalog).flatMap(([sport, items]) => items.map((team) => ({ sport, team })));
+  const liveTeams = state.espnTeams.items.map((item) => ({ sport: item.sport, team: item.name }));
+  const teams = [...new Map([...liveTeams, ...staticTeams].map((item) => [item.team, item])).values()];
   const teamResults = teams.filter(({ team }) => normalized(team).includes(q)).slice(0, 5).map(({ sport, team }) => ({ type: "team", label: team, meta: sport, id: team }));
   return [...playerResults, ...teamResults].slice(0, 8);
+}
+
+async function loadEspnTeams() {
+  if (state.espnTeams.loading || state.espnTeams.loaded) return;
+  state.espnTeams = { loading: true, loaded: false, items: [] };
+  try {
+    const response = await fetch("/api/espn?type=teams");
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "ESPN team list failed.");
+    state.espnTeams = { loading: false, loaded: true, items: data.teams || [] };
+  } catch {
+    state.espnTeams = { loading: false, loaded: true, items: [] };
+  }
+  if (state.searchQuery) renderGlobalSearchResults();
+}
+
+async function loadEspnRoster(team, sport) {
+  if (!team || !sport || state.espnRoster.loading || state.espnRoster.team === team) return;
+  if (!["NBA", "WNBA", "NFL", "MLB", "NHL", "CFB", "CBB", "Women's CBB", "World Cup", "Soccer"].includes(sport)) {
+    state.espnRoster = { team, loading: false, data: null, error: "ESPN rosters are not connected for this sport yet." };
+    renderTeam();
+    return;
+  }
+  state.espnRoster = { team, loading: true, data: null, error: "" };
+  renderTeam();
+  try {
+    const response = await fetch(`/api/espn?type=roster&sport=${encodeURIComponent(sport)}&team=${encodeURIComponent(team)}`);
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "ESPN roster failed.");
+    state.espnRoster = { team, loading: false, data, error: "" };
+  } catch (error) {
+    state.espnRoster = { team, loading: false, data: null, error: error.message || "ESPN roster data is unavailable." };
+  }
+  renderTeam();
+  bindDynamicEvents();
+}
+
+async function loadEspnScoreboard(sport) {
+  if (!espnScoreboardSports.has(sport) || state.espnScores[sport]) return;
+  state.espnScores[sport] = { loading: true, events: [], error: "" };
+  renderSports();
+  try {
+    const response = await fetch(`/api/espn?type=scoreboard&sport=${encodeURIComponent(sport)}`);
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "ESPN scoreboard failed.");
+    state.espnScores[sport] = { loading: false, events: data.events || [], error: "" };
+  } catch (error) {
+    state.espnScores[sport] = { loading: false, events: [], error: error.message || "ESPN scoreboard is unavailable." };
+  }
+  if (state.activeSport === sport) {
+    renderSports();
+    bindDynamicEvents();
+  }
 }
 
 function renderGlobalSearchResults() {
@@ -547,13 +750,25 @@ function sportCard(sport) {
   return `<button class="sport-card" data-sport="${sport}"><div class="card-row"><h3 class="card-title">${sportLabel(sport)}</h3>${badge(liveCount ? "Live" : "Slate", liveCount ? "green" : "yellow")}</div><span class="subtle">${playerCount} tracked markets</span><strong class="score">${Math.max(68, 96 - sport.length * 2)}</strong></button>`;
 }
 
-function renderSports() {
-  const sportPlayers = players.filter((player) => player.sport === state.activeSport && hasActiveLine(player)).sort((a, b) => b.valueScore - a.valueScore);
-  const sportGames = games.filter((game) => game.sport === state.activeSport && game.status === "LIVE");
-  qs("#view-sports").innerHTML = `<div class="tabs">${orderedSports().map((sport) => `<button class="tab ${sport === state.activeSport ? "active" : ""}" data-tab-sport="${sport}">${sportLabel(sport)}</button>`).join("")}</div><div class="sports-layout"><section class="panel"><div class="section-head"><h2>Players</h2><p>Current prop lines</p></div><div class="list">${sportPlayers.length ? sportPlayers.map(playerCard).join("") : emptyState("No active tracked lines in this sport right now.")}</div></section><aside class="score-rail"><div class="section-head compact-head"><h2>Live</h2></div><div class="list">${sportGames.length ? sportGames.map(liveScoreCard).join("") : emptyState("No live scores.")}</div></aside></div>`;
+function espnScoreboardPanel(sport) {
+  if (!espnScoreboardSports.has(sport)) {
+    const sportGames = games.filter((game) => game.sport === sport && game.status === "LIVE");
+    return `<aside class="score-rail"><div class="section-head compact-head"><h2>Events</h2></div><div class="list">${sportGames.length ? sportGames.map(liveScoreCard).join("") : emptyState("No current events.")}</div></aside>`;
+  }
+  const feed = state.espnScores[sport];
+  if (!feed || feed.loading) return `<aside class="score-rail"><div class="section-head compact-head"><h2>ESPN Events</h2></div><div class="empty-state">Loading current events...</div></aside>`;
+  if (feed.error) return `<aside class="score-rail"><div class="section-head compact-head"><h2>ESPN Events</h2></div><div class="empty-state">${escapeHtml(feed.error)}</div></aside>`;
+  const events = feed.events.slice(0, 8);
+  return `<aside class="score-rail espn-event-rail"><div class="section-head compact-head"><h2>ESPN Events</h2><p>${events.length} current</p></div><div class="list">${events.length ? events.map((event) => `<article class="espn-event-card"><span>${escapeHtml(event.league || sport)}</span><strong>${escapeHtml(event.name)}</strong><small>${escapeHtml(event.status)}</small>${event.teams?.length ? `<em>${event.teams.map((team) => `${escapeHtml(team.name)}${team.score !== "" ? ` ${escapeHtml(team.score)}` : ""}`).join(" - ")}</em>` : ""}</article>`).join("") : emptyState("No current ESPN events for this sport.")}</div></aside>`;
 }
 
-function renderTeam() {
+function renderSports() {
+  const sportPlayers = players.filter((player) => player.sport === state.activeSport && hasActiveLine(player)).sort((a, b) => b.valueScore - a.valueScore);
+  qs("#view-sports").innerHTML = `<div class="tabs">${orderedSports().map((sport) => `<button class="tab ${sport === state.activeSport ? "active" : ""}" data-tab-sport="${sport}">${sportLabel(sport)}</button>`).join("")}</div><div class="sports-layout"><section class="panel"><div class="section-head"><h2>Players</h2><p>Current prop lines</p></div><div class="list">${sportPlayers.length ? sportPlayers.map(playerCard).join("") : emptyState("No active tracked lines in this sport right now.")}</div></section>${espnScoreboardPanel(state.activeSport)}</div>`;
+  loadEspnScoreboard(state.activeSport);
+}
+
+function renderTeamFallback() {
   const team = state.selectedTeam;
   const sport = teamSport(team);
   const roster = teamPlayers(team);
@@ -574,6 +789,52 @@ function renderTeam() {
   const nextPanel = dbNext.length ? `<section><div class="section-head compact-head"><h2>Upcoming</h2></div><div class="list">${dbNext.map((event) => `<div class="followed-team"><span><strong>${event.strEvent}</strong><small>${event.dateEvent || ""} ${event.strTime || ""}</small></span></div>`).join("")}</div></section>` : "";
   const lastPanel = dbLast.length ? `<section><div class="section-head compact-head"><h2>Recent Results</h2></div><div class="list">${dbLast.map((event) => `<div class="followed-team"><span><strong>${event.strEvent}</strong><small>${event.intHomeScore || "0"} - ${event.intAwayScore || "0"} · ${event.dateEvent || ""}</small></span></div>`).join("")}</div></section>` : "";
   qs("#view-team").innerHTML = `<section class="panel"><div class="section-head"><div><h2>${team}</h2><p>${sport || (dbTeam && dbTeam.strSport) || "Team"} overview</p></div>${sport ? badge(sport, "green") : ""}</div>${dbPanel}${game ? `<div class="team-game-card"><div><span class="subtle">Current game</span><h3>${game.teams}</h3></div><strong class="score number-blue">${game.score}</strong></div>` : `<div class="empty-state">No current game loaded for this team.</div>`}<div class="team-layout"><section><div class="section-head compact-head"><h2>Starting / Featured Players</h2></div><div class="list">${starters.length ? starters.map((player) => `<button class="player-card" data-player="${player.id}"><div class="card-row"><div><h3 class="card-title">${player.name}</h3><span class="subtle">${playerFullTeam(player)} - ${player.stat}</span></div>${badge(player.trend, player.status)}</div><div class="book-line-row">${primaryLineSummary(player)}</div></button>`).join("") : emptyState("No roster data loaded yet.")}</div></section><aside><div class="section-head compact-head"><h2>Out / Watch List</h2></div><div class="list">${outs.length ? outs.map((player) => `<div class="followed-team"><span><strong>${player.name}</strong><small>${player.injury}</small></span></div>`).join("") : `<div class="empty-state">No listed outs right now.</div>`}</div></aside>${nextPanel}${lastPanel}</div></section>`;
+  if (!state.sportsDb.loading && state.sportsDb.team !== team) loadSportsDbTeam(team);
+}
+
+function espnAthleteCard(player) {
+  const initials = escapeHtml(player.name).split(" ").map((part) => part[0]).slice(0, 2).join("");
+  const injury = player.injury ? `<span class="roster-injury">${escapeHtml(player.injury)}</span>` : "";
+  return `<article class="roster-player-card">${player.headshot ? `<img src="${player.headshot}" alt="${escapeHtml(player.name)}" loading="lazy" />` : `<span class="roster-avatar">${initials}</span>`}<div><strong>${escapeHtml(player.name)}</strong><small>${player.jersey ? `#${escapeHtml(player.jersey)} - ` : ""}${escapeHtml(player.position || "Player")}</small></div>${injury}</article>`;
+}
+
+function espnRosterPanel(team) {
+  const rosterState = state.espnRoster;
+  if (rosterState.team !== team || rosterState.loading) return `<section class="roster-source"><div class="section-head compact-head"><div><h2>Team Roster</h2><p>Loading current players from ESPN...</p></div>${badge("ESPN", "yellow")}</div><div class="roster-loading"><span></span><span></span><span></span></div></section>`;
+  if (rosterState.error) return `<section class="roster-source"><div class="section-head compact-head"><div><h2>Team Roster</h2><p>${escapeHtml(rosterState.error)}</p></div>${badge("ESPN", "red")}</div></section>`;
+  const data = rosterState.data;
+  if (!data) return "";
+  const updated = data.updatedAt ? new Date(data.updatedAt).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "Current";
+  return `<section class="roster-source"><div class="section-head roster-source-head"><div><h2>Team Roster</h2><p>ESPN roster - updated ${updated}</p></div>${badge(data.season || "ESPN", "green")}</div><div class="roster-sections">${data.sections.map((section) => `<section class="roster-section"><div class="sport-strip-head"><h3>${escapeHtml(section.title)}</h3><span class="subtle">${section.players.length} players</span></div><div class="roster-grid">${section.players.map(espnAthleteCard).join("")}</div></section>`).join("")}</div></section>`;
+}
+
+function espnTeamEventRow(event) {
+  const score = (event.teams || []).map((entry) => `${escapeHtml(entry.name)}${entry.score !== "" ? ` ${escapeHtml(entry.score)}` : ""}`).join(" - ");
+  const date = event.date ? new Date(event.date).toLocaleDateString([], { month: "short", day: "numeric" }) : "";
+  return `<div class="followed-team"><span><strong>${escapeHtml(event.name)}</strong><small>${score || escapeHtml(event.venue || "")}</small></span><span class="team-event-status">${date}<small>${escapeHtml(event.status)}</small></span></div>`;
+}
+
+function renderTeam() {
+  const team = state.selectedTeam;
+  const sport = teamSport(team);
+  const game = teamGame(team);
+  const sportsDb = sportsDbTeam();
+  const dbTeam = sportsDb && sportsDb.team;
+  const dbNext = sportsDb && sportsDb.nextEvents ? sportsDb.nextEvents.slice(0, 3) : [];
+  const dbLast = sportsDb && sportsDb.lastEvents ? sportsDb.lastEvents.slice(0, 3) : [];
+  const espnData = state.espnRoster.team === team ? state.espnRoster.data : null;
+  const teamInfo = espnData && espnData.team;
+  const espnNext = espnData?.schedule?.upcoming || [];
+  const espnRecent = espnData?.schedule?.recent || [];
+  const dbPanel = !espnData && dbTeam ? `<div class="sportsdb-panel"><div><span class="subtle">SportsDB fallback</span><h3>${escapeHtml(dbTeam.strTeam)}</h3><p class="subtle">${escapeHtml(dbTeam.strLeague || sport || "Team")}${dbTeam.strStadium ? ` - ${escapeHtml(dbTeam.strStadium)}` : ""}</p></div>${dbTeam.strBadge ? `<img src="${dbTeam.strBadge}" alt="${escapeHtml(dbTeam.strTeam)} badge" />` : ""}</div>` : "";
+  const nextPanel = espnNext.length
+    ? `<section><div class="section-head compact-head"><h2>Upcoming</h2><p>ESPN</p></div><div class="list">${espnNext.map(espnTeamEventRow).join("")}</div></section>`
+    : dbNext.length ? `<section><div class="section-head compact-head"><h2>Upcoming</h2></div><div class="list">${dbNext.map((event) => `<div class="followed-team"><span><strong>${escapeHtml(event.strEvent)}</strong><small>${escapeHtml(event.dateEvent || "")} ${escapeHtml(event.strTime || "")}</small></span></div>`).join("")}</div></section>` : "";
+  const lastPanel = espnRecent.length
+    ? `<section><div class="section-head compact-head"><h2>Recent Results</h2><p>ESPN</p></div><div class="list">${espnRecent.map(espnTeamEventRow).join("")}</div></section>`
+    : dbLast.length ? `<section><div class="section-head compact-head"><h2>Recent Results</h2></div><div class="list">${dbLast.map((event) => `<div class="followed-team"><span><strong>${escapeHtml(event.strEvent)}</strong><small>${event.intHomeScore || "0"} - ${event.intAwayScore || "0"} - ${escapeHtml(event.dateEvent || "")}</small></span></div>`).join("")}</div></section>` : "";
+  qs("#view-team").innerHTML = `<section class="panel"><div class="team-title-row"><div class="team-identity">${teamInfo?.logo ? `<img src="${teamInfo.logo}" alt="${escapeHtml(team)} logo" />` : ""}<div><span class="eyebrow">${escapeHtml(sport || "Team")}</span><h2>${escapeHtml(teamInfo?.name || team)}</h2><p>${escapeHtml([teamInfo?.record, teamInfo?.standing].filter(Boolean).join(" - ") || "Team overview")}</p></div></div>${sport ? badge(sport, "green") : ""}</div>${game ? `<div class="team-game-card"><div><span class="subtle">Current game</span><h3>${escapeHtml(game.teams)}</h3></div><strong class="score number-blue">${escapeHtml(game.score)}</strong></div>` : ""}${espnRosterPanel(team)}${dbPanel}<div class="team-layout team-context">${nextPanel}${lastPanel}</div></section>`;
+  if (!state.espnRoster.loading && state.espnRoster.team !== team) loadEspnRoster(team, sport);
   if (!state.sportsDb.loading && state.sportsDb.team !== team) loadSportsDbTeam(team);
 }
 
@@ -682,9 +943,13 @@ function renderMovementDetail(player) {
 }
 
 function renderProfile() {
+  if (!state.authUser) {
+    qs("#view-profile").innerHTML = `<section class="panel profile-signed-out"><div><h2>Sign in to build your profile</h2><p>Your picture, bio, sports, and followed teams are kept separate from every other user.</p><button class="primary-button" data-open-auth="signin">Sign in</button></div></section>`;
+    return;
+  }
   const teamQuery = state.teamSearchQuery || "";
   const teamMatches = searchResults(teamQuery).filter((item) => item.type === "team" && state.selectedSports.has(item.meta) && !state.selectedTeams.has(item.id));
-  qs("#view-profile").innerHTML = `<div class="profile-layout"><section class="panel"><div class="profile-editor-head"><button class="profile-photo-button" data-avatar-edit>${state.avatarUrl ? `<img src="${state.avatarUrl}" alt="Profile" />` : "JO"}</button><div><h2>Profile</h2><p class="subtle">Edit picture and bio</p></div></div><label class="field-label">Bio</label><textarea class="bio-input" data-profile-bio placeholder="Add a short bio">${state.bio}</textarea>${state.bioWarning ? `<div class="bio-warning">${state.bioWarning}</div>` : ""}</section><section class="panel"><div class="section-head section-head-controls"><div><h2>Sports Interested In</h2><p>Collapse or expand your sports</p></div><button class="mini-icon-button" data-collapse-section="profile-sports">${state.collapsedSections.has("profile-sports") ? "v" : "^"}</button></div>${state.collapsedSections.has("profile-sports") ? "" : `<div class="profile-sports">${orderedSports().map((sport) => `<button class="sport-toggle ${state.selectedSports.has(sport) ? "active" : ""}" data-toggle-sport="${sport}"><span>${sportLabel(sport)}</span><span>${state.selectedSports.has(sport) ? "On" : "Off"}</span></button>`).join("")}</div>`}</section><section class="panel"><div class="section-head section-head-controls"><div><h2>Teams Following</h2><p>Search a team, then add it</p></div><button class="mini-icon-button" data-collapse-section="profile-teams">${state.collapsedSections.has("profile-teams") ? "v" : "^"}</button></div>${state.collapsedSections.has("profile-teams") ? "" : `<div class="team-search-row"><input class="global-search team-search-input" data-team-search type="search" placeholder="Search teams to add" value="${teamQuery}" /></div><div class="team-add-results">${teamMatches.map((item) => `<button data-add-team="${item.id}"><span><strong>${item.label}</strong><small>${item.meta}</small></span><span>+</span></button>`).join("") || `<span class="subtle">Search by team name to add.</span>`}</div><div class="followed-team-list">${[...state.selectedTeams].map((team) => `<div class="followed-team"><span><strong>${team}</strong><small>${teamSport(team)}</small></span><button data-remove-team="${team}">Remove</button></div>`).join("")}</div>`}</section></div>`;
+  qs("#view-profile").innerHTML = `<div class="profile-layout"><section class="panel"><div class="profile-editor-head"><button class="profile-photo-button" data-avatar-edit aria-label="Change profile picture">${state.avatarUrl ? `<img src="${state.avatarUrl}" alt="Profile" />` : userInitials()}</button><div><h2>${escapeHtml(state.authUser.name)}</h2><p class="subtle">${escapeHtml(state.authUser.email)}</p></div></div><label class="field-label">Bio</label><textarea class="bio-input" data-profile-bio placeholder="Add a short bio" maxlength="240">${escapeHtml(state.bio)}</textarea>${state.bioWarning ? `<div class="bio-warning">${state.bioWarning}</div>` : ""}</section><section class="panel"><div class="section-head section-head-controls"><div><h2>Sports Interested In</h2><p>Collapse or expand your sports</p></div><button class="mini-icon-button" data-collapse-section="profile-sports">${state.collapsedSections.has("profile-sports") ? "v" : "^"}</button></div>${state.collapsedSections.has("profile-sports") ? "" : `<div class="profile-sports">${orderedSports().map((sport) => `<button class="sport-toggle ${state.selectedSports.has(sport) ? "active" : ""}" data-toggle-sport="${sport}"><span>${sportLabel(sport)}</span><span>${state.selectedSports.has(sport) ? "On" : "Off"}</span></button>`).join("")}</div>`}</section><section class="panel"><div class="section-head section-head-controls"><div><h2>Teams Following</h2><p>Search a team, then add it</p></div><button class="mini-icon-button" data-collapse-section="profile-teams">${state.collapsedSections.has("profile-teams") ? "v" : "^"}</button></div>${state.collapsedSections.has("profile-teams") ? "" : `<div class="team-search-row"><input class="global-search team-search-input" data-team-search type="search" placeholder="Search teams to add" value="${escapeHtml(teamQuery)}" /></div><div class="team-add-results">${teamMatches.map((item) => `<button data-add-team="${item.id}"><span><strong>${item.label}</strong><small>${item.meta}</small></span><span>+</span></button>`).join("") || `<span class="subtle">Search by team name to add.</span>`}</div><div class="followed-team-list">${[...state.selectedTeams].map((team) => `<div class="followed-team"><span><strong>${team}</strong><small>${teamSport(team)}</small></span><button data-remove-team="${team}">Remove</button></div>`).join("")}</div>`}</section></div>`;
 }
 
 function renderAll() {
@@ -782,6 +1047,7 @@ function bindDynamicEvents() {
       const sport = button.dataset.toggleSport;
       if (state.selectedSports.has(sport)) state.selectedSports.delete(sport);
       else state.selectedSports.add(sport);
+      persistCurrentProfile();
       renderAll();
       showView("profile");
     });
@@ -795,6 +1061,7 @@ function bindDynamicEvents() {
       const warningChanged = Boolean(state.bioWarning) !== result.blocked;
       state.bio = result.clean;
       state.bioWarning = result.blocked ? "That word is not allowed in bios. Slurs and the F-bomb are blocked." : "";
+      persistCurrentProfile();
       if (input.value !== result.clean) input.value = result.clean;
       if (result.blocked || warningChanged) {
         renderProfile();
@@ -813,6 +1080,7 @@ function bindDynamicEvents() {
     button.addEventListener("click", () => {
       state.selectedTeams.add(button.dataset.addTeam);
       state.teamSearchQuery = "";
+      persistCurrentProfile();
       renderProfile();
       bindDynamicEvents();
     });
@@ -820,6 +1088,7 @@ function bindDynamicEvents() {
   qsa("[data-remove-team]").forEach((button) => {
     button.addEventListener("click", () => {
       state.selectedTeams.delete(button.dataset.removeTeam);
+      persistCurrentProfile();
       renderProfile();
       bindDynamicEvents();
     });
@@ -841,6 +1110,9 @@ function bindDynamicEvents() {
       renderAll();
       showView(state.currentView);
     });
+  });
+  qsa("[data-open-auth]").forEach((button) => {
+    button.addEventListener("click", () => showAuthModal(button.dataset.openAuth || "signin"));
   });
 }
 
@@ -886,24 +1158,76 @@ qs("#profile-button").addEventListener("click", () => {
   qs("#profile-menu").classList.toggle("active", state.profileMenuOpen);
 });
 
-qs("#avatar-upload").addEventListener("change", (event) => {
+qs("#avatar-upload").addEventListener("change", async (event) => {
   const file = event.target.files && event.target.files[0];
-  if (!file) return;
-  const reader = new FileReader();
-  reader.addEventListener("load", () => {
-    state.avatarUrl = reader.result;
-    qs("#profile-button").innerHTML = `<img src="${state.avatarUrl}" alt="Profile" />`;
+  if (!file || !state.authUser) return;
+  try {
+    state.avatarUrl = await resizedProfileImage(file);
+    persistCurrentProfile();
+    renderAccountControl();
     renderProfile();
-  });
-  reader.readAsDataURL(file);
+    bindDynamicEvents();
+  } catch (error) {
+    state.bioWarning = error.message || "That profile picture could not be saved.";
+    renderProfile();
+    bindDynamicEvents();
+  }
+  event.target.value = "";
 });
 
-qsa("[data-profile-action]").forEach((button) => {
-  button.addEventListener("click", () => {
+qs("#profile-menu").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-profile-action]");
+  if (!button) return;
+  const action = button.dataset.profileAction;
+  state.profileMenuOpen = false;
+  renderAccountControl();
+  if (action === "profile") showView("profile");
+  if (action === "signin" || action === "signup") showAuthModal(action);
+  if (action === "signout") signOut();
+});
+
+qsa("[data-auth-mode]").forEach((button) => button.addEventListener("click", () => showAuthModal(button.dataset.authMode)));
+qs("#auth-close").addEventListener("click", closeAuthModal);
+qs("#auth-modal").addEventListener("click", (event) => { if (event.target === qs("#auth-modal")) closeAuthModal(); });
+qs("#auth-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const email = normalized(qs("#auth-email").value);
+  const password = qs("#auth-password").value;
+  const name = qs("#auth-name").value.trim();
+  const errorBox = qs("#auth-error");
+  const accounts = readAccounts();
+  errorBox.textContent = "";
+  try {
+    if (state.authMode === "signup") {
+      if (!name) throw new Error("Enter a display name.");
+      if (accounts[email]) throw new Error("An account with that email already exists on this device.");
+      const salt = crypto.getRandomValues(new Uint32Array(4)).join("-");
+      accounts[email] = {
+        name,
+        salt,
+        passwordHash: await passwordDigest(password, salt),
+        profile: { avatarUrl: "", bio: "", selectedTeams: [], selectedSports: defaultSelectedSports },
+      };
+      writeAccounts(accounts);
+    } else {
+      const account = accounts[email];
+      if (!account || account.passwordHash !== await passwordDigest(password, account.salt)) throw new Error("Email or password is incorrect.");
+    }
+    const account = readAccounts()[email];
+    state.authUser = { email, name: account.name };
+    localStorage.setItem(SESSION_STORE_KEY, email);
+    applyProfile(account.profile);
     state.profileMenuOpen = false;
-    qs("#profile-menu").classList.remove("active");
-    if (button.dataset.profileAction === "profile") showView("profile");
-  });
+    closeAuthModal();
+    renderAll();
+    renderAccountControl();
+    showView("profile");
+  } catch (error) {
+    errorBox.textContent = error.message || "The account could not be opened.";
+  }
 });
 
+loadAuthSession();
+loadEspnTeams();
 renderAll();
+renderAccountControl();
